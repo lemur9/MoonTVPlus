@@ -1,3 +1,5 @@
+import { runAdRule } from '@/lib/lemur/ad-filter-runtime';
+
 /* HLS 去广告（客户端侧）—— /play 和 /duanju/play 共用这一份：
    浏览器直连源站拉 m3u8，用自定义 hls.js loader 在响应里过滤广告分段。
    两个页面都从这里拿 filterAdsFromM3U8 / createAdFilteringHlsLoader /
@@ -13,37 +15,15 @@ const AD_KEYWORDS = [
   'redtraffic',
 ];
 
-export function filterAdsFromM3U8(
+export async function filterAdsFromM3U8(
   type: string,
   m3u8Content: string,
-  customCode?: string
-): string {
-  // 自定义去广告代码优先（管理员在后台配的，按源区分）
-  if (customCode && customCode.trim()) {
-    try {
-      // 去掉 TypeScript 类型注解，当纯 JS 执行
-      const jsCode = customCode
-        .replace(
-          /(\w+)\s*:\s*(string|number|boolean|any|void|never|unknown|object)\s*([,)])/g,
-          '$1$3'
-        )
-        .replace(
-          /\)\s*:\s*(string|number|boolean|any|void|never|unknown|object)\s*\{/g,
-          ') {'
-        )
-        .replace(
-          /(const|let|var)\s+(\w+)\s*:\s*(string|number|boolean|any|void|never|unknown|object)\s*=/g,
-          '$1 $2 ='
-        );
-      const customFunction = new Function(
-        'type',
-        'm3u8Content',
-        jsCode + '\nreturn filterAdsFromM3U8(type, m3u8Content);'
-      );
-      return customFunction(type, m3u8Content);
-    } catch (err) {
-      console.error('执行自定义去广告代码失败，使用默认规则:', err);
-    }
+  customCode?: string,
+  baseUrl = '',
+  signal?: AbortSignal
+): Promise<string> {
+  if (customCode?.trim()) {
+    return runAdRule(customCode, type, m3u8Content, baseUrl, signal);
   }
 
   // 默认规则：按关键字丢广告分段
@@ -97,23 +77,37 @@ export function createAdFilteringHlsLoader(
     constructor(config: any) {
       super(config);
       const load = this.load.bind(this);
+      let active: AbortController | undefined;
+      for (const method of ['abort', 'destroy']) {
+        const original = this[method].bind(this);
+        this[method] = (...args: unknown[]) => {
+          active?.abort();
+          return original(...args);
+        };
+      }
       this.load = function (context: any, config: any, callbacks: any) {
+        active?.abort();
         // 只拦 manifest 和 level，分片本身不需要处理
         if (context?.type === 'manifest' || context?.type === 'level') {
+          const controller = new AbortController();
+          active = controller;
           const onSuccess = callbacks.onSuccess;
-          callbacks.onSuccess = function (
+          callbacks.onSuccess = async function (
             response: any,
             stats: any,
             ctx: any,
             networkDetails: any
           ) {
             if (response.data && typeof response.data === 'string') {
-              response.data = filterAdsFromM3U8(
+              response.data = await filterAdsFromM3U8(
                 getSource(),
                 response.data,
-                getCustomCode()
+                getCustomCode(),
+                response.url || context.url,
+                controller.signal
               );
             }
+            if (controller.signal.aborted) return;
             return onSuccess(response, stats, ctx, networkDetails);
           };
         }

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { getConfig } from '@/lib/config';
+import { runAdRule } from '@/lib/lemur/ad-filter-runtime';
 import { validateProxyUrlServerSide } from '@/lib/server/ssrf';
 
 export const runtime = 'nodejs';
@@ -152,23 +153,10 @@ export async function GET(request: NextRequest) {
       const customAdFilterCode = config.SiteConfig?.CustomAdFilterCode || '';
 
       if (customAdFilterCode && customAdFilterCode.trim()) {
-        try {
-          // 移除 TypeScript 类型注解,转换为纯 JavaScript
-          const jsCode = customAdFilterCode
-            .replace(/(\w+)\s*:\s*(string|number|boolean|any|void|never|unknown|object)\s*([,)])/g, '$1$3')
-            .replace(/\)\s*:\s*(string|number|boolean|any|void|never|unknown|object)\s*\{/g, ') {')
-            .replace(/(const|let|var)\s+(\w+)\s*:\s*(string|number|boolean|any|void|never|unknown|object)\s*=/g, '$1 $2 =');
-
-          // 创建并执行自定义函数
-          const customFunction = new Function('type', 'm3u8Content',
-            jsCode + '\nreturn filterAdsFromM3U8(type, m3u8Content);'
-          );
-          m3u8Content = customFunction(source, m3u8Content);
-        } catch (err) {
-          console.error('执行自定义去广告代码失败,使用默认规则:', err);
-          // 继续使用默认规则
-          m3u8Content = filterAdsFromM3U8Default(source, m3u8Content);
-        }
+        m3u8Content = await runAdRule(
+          customAdFilterCode, source, m3u8Content, response.url || m3u8Url,
+          request.signal, validateProxyUrlServerSide
+        );
       } else {
         // 使用默认去广告规则
         m3u8Content = filterAdsFromM3U8Default(source, m3u8Content);
