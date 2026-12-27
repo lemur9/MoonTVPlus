@@ -1,9 +1,56 @@
 // Paste the whole file into 自定义去广告 on the patched MoonTVPlus build.
 // On older builds return the original string synchronously.
 function filterAdsFromM3U8(type, text, baseUrl, signal, probe) {
+  if (!probe) return text;
+  if (!/^(rycj|如意资源|(?:www\.)?ryzyw\.com)(\+|$)/i.test(type)) {
+    // Keep MoonTVPlus defaults for unrelated sources.
+    const m3u8Content = text;
+    const AD_KEYWORDS = [
+      'sponsor',
+      '/ad/',
+      '/ads/',
+      'advert',
+      'advertisement',
+      '/adjump',
+      'redtraffic',
+    ];
+
+    // 默认规则：按关键字丢广告分段
+    if (!m3u8Content) return '';
+
+    const lines = m3u8Content.split('\n');
+    const filteredLines = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+
+      // #EXT-X-DISCONTINUITY 直接去掉
+      if (line.includes('#EXT-X-DISCONTINUITY')) {
+        i++;
+        continue;
+      }
+
+      // #EXTINF 下一行是分段地址，命中广告关键字就把两行一起丢
+      if (line.includes('#EXTINF:')) {
+        if (i + 1 < lines.length) {
+          const nextLine = lines[i + 1];
+          const containsAdKeyword = AD_KEYWORDS.some((keyword) =>
+            nextLine.toLowerCase().includes(keyword.toLowerCase())
+          );
+          if (containsAdKeyword) {
+            i += 2;
+            continue;
+          }
+        }
+      }
+
+      filteredLines.push(line);
+      i++;
+    }
+
+    return filteredLines.join('\n');
+  }
   if (
-    !probe ||
-    !/^(rycj|如意资源)(\+|$)/i.test(type) ||
     !text.includes('#EXT-X-DISCONTINUITY') ||
     !text.trimEnd().endsWith('#EXT-X-ENDLIST')
   )
@@ -12,6 +59,7 @@ function filterAdsFromM3U8(type, text, baseUrl, signal, probe) {
   // Only plain, complete TS playlists. Leave keys, maps, byte ranges and live streams alone.
   const lines = text.trimEnd().split(/\r?\n/);
   const groups = [];
+  let durations = [];
   let start = 0,
     time = 0,
     duration = 0,
@@ -20,7 +68,12 @@ function filterAdsFromM3U8(type, text, baseUrl, signal, probe) {
     tail = 0;
   function close(end) {
     if (!first || duration) return false;
-    groups.push({ start, end, time, first, last, tail });
+    const priority =
+      durations.length >= 4 &&
+      durations[durations.length - 1] < durations[0] &&
+      durations.slice(0, -1).every((v) => v === durations[0]);
+    durations = [];
+    groups.push({ priority, start, end, time, first, last, tail });
     start = end;
     time = 0;
     first = '';
@@ -30,6 +83,7 @@ function filterAdsFromM3U8(type, text, baseUrl, signal, probe) {
     const line = lines[i].trim();
     if (!line) continue;
     if (line === '#EXT-X-DISCONTINUITY') {
+      if (!groups.length && !first && !duration) continue;
       if (!close(i)) return text;
     } else if (line.startsWith('#EXTINF:')) {
       if (duration) return text;
@@ -47,6 +101,7 @@ function filterAdsFromM3U8(type, text, baseUrl, signal, probe) {
       if (!first) first = line;
       last = line;
       tail = time;
+      durations.push(duration);
       time += duration;
       duration = 0;
     }
@@ -165,6 +220,13 @@ function filterAdsFromM3U8(type, text, baseUrl, signal, probe) {
     }
   }
   if (!candidates.length) return text;
+  // Prioritize the short-tail pattern, but require independent PTS verification.
+  const priority = candidates.filter(
+    ({ i, j }) => i === j && groups[i].priority
+  );
+  if (priority.length && priority.length <= 6)
+    candidates.splice(0, candidates.length, ...priority);
+  else candidates.splice(12);
   const cache = new Map();
   function head(url) {
     if (!cache.has(url))
@@ -181,6 +243,11 @@ function filterAdsFromM3U8(type, text, baseUrl, signal, probe) {
   async function worker() {
     while (candidates.length && !signal.aborted) {
       const { i, j } = candidates.shift();
+      if (groups[i].priority) {
+        head(groups[i - 1].first);
+        head(groups[j + 1].first);
+        head(groups[i].last);
+      }
       const ad = await head(groups[i].first);
       if (!ad || ad.pts > 3000) continue;
       const prev = await head(groups[i - 1].first);
