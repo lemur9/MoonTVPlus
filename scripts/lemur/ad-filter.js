@@ -1,3 +1,4 @@
+// @lemur-verified-vod
 // Paste the whole file into 自定义去广告 on the patched MoonTVPlus build.
 // On older builds return the original string synchronously.
 function filterAdsFromM3U8(type, text, baseUrl, signal, probe) {

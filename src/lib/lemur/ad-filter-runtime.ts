@@ -1,3 +1,7 @@
+// Only opt-in VOD rules can reuse verified cuts. Keep exact inputs in memory
+// briefly so changed playlists, credentials or rule versions cannot collide.
+const verified = new Map<string, { until: number; playlist: string }>();
+
 // Administrator scripts are trusted code, just like the original synchronous hook.
 // The deadline bounds asynchronous work, not CPU-bound JavaScript.
 export async function runAdRule(
@@ -11,8 +15,27 @@ export async function runAdRule(
   const stop = new AbortController();
   const cancel = () => stop.abort();
   if (parent?.aborted) return text;
+  const reusable =
+    code.startsWith('// @lemur-verified-vod') &&
+    /^(rycj|如意资源|(?:www\.)?ryzyw\.com)(\+|$)/i.test(type) &&
+    text.length <= 128 * 1024 &&
+    code.length <= 32768 &&
+    text.trimEnd().endsWith('#EXT-X-ENDLIST') &&
+    text.includes('#EXT-X-DISCONTINUITY');
+  const key = reusable ? JSON.stringify([type, baseUrl, code, text]) : '';
+  if (key) {
+    const now = Date.now();
+    verified.forEach((item, k) => {
+      if (item.until <= now) verified.delete(k);
+    });
+    const hit = verified.get(key);
+    if (hit) return hit.playlist;
+  }
   parent?.addEventListener('abort', cancel, { once: true });
-  const deadline = setTimeout(cancel, 1500);
+  const deadline = setTimeout(
+    cancel,
+    reusable ? (validate ? 3000 : 4500) : 1500
+  );
   const fallback = new Promise<string>((resolve) =>
     stop.signal.addEventListener('abort', () => resolve(text), { once: true })
   );
@@ -84,11 +107,25 @@ export async function runAdRule(
       invoke(type, text, baseUrl, stop.signal, probe),
       fallback,
     ]);
-    return typeof result === 'string' &&
-      result.trimStart().startsWith('#EXTM3U') &&
-      (!text.includes('#EXTINF:') || result.includes('#EXTINF:'))
-      ? result
-      : text;
+    if (
+      typeof result !== 'string' ||
+      !result.trimStart().startsWith('#EXTM3U') ||
+      (text.includes('#EXTINF:') && !result.includes('#EXTINF:'))
+    )
+      return text;
+    if (
+      key &&
+      !stop.signal.aborted &&
+      result.length < text.length &&
+      result.split('#EXTINF:').length < text.split('#EXTINF:').length
+    ) {
+      if (verified.size >= 12) verified.delete(verified.keys().next().value!);
+      verified.set(key, {
+        until: Date.now() + 30 * 60 * 1000,
+        playlist: result,
+      });
+    }
+    return result;
   } catch {
     return text;
   } finally {
